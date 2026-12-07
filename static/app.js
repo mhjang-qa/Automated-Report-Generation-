@@ -1,4 +1,5 @@
 const state = {
+  pdfFile: null,
   sourceUrl: "",
   sourcePageId: "",
   title: "",
@@ -41,6 +42,14 @@ const el = {
   loginBtn: document.querySelector("#loginBtn"),
   loginMessage: document.querySelector("#loginMessage"),
   notionUrl: document.querySelector("#notionUrl"),
+  ticketSource: document.querySelector("#ticketSource"),
+  notionSourceFields: document.querySelector("#notionSourceFields"),
+  pdfSourceFields: document.querySelector("#pdfSourceFields"),
+  pdfDropZone: document.querySelector("#pdfDropZone"),
+  pdfFileInput: document.querySelector("#pdfFileInput"),
+  pdfFileInfo: document.querySelector("#pdfFileInfo"),
+  analyzePdfBtn: document.querySelector("#analyzePdfBtn"),
+  pdfProgress: document.querySelector("#pdfProgress"),
   ticketTab: document.querySelector("#ticketTab"),
   embedTab: document.querySelector("#embedTab"),
   pixelTab: document.querySelector("#pixelTab"),
@@ -446,7 +455,11 @@ function reloadLocalizationApp() {
 function syncButtons() {
   const busy = state.busy || state.isAnalyzing;
   el.analyzeBtn.disabled = busy || isGeminiCoolingDown();
-  el.registerBtn.disabled = busy || !state.summary;
+  el.analyzePdfBtn.disabled = el.analyzeBtn.disabled || !state.pdfFile;
+  el.ticketSource.disabled = busy;
+  el.pdfDropZone.disabled = busy;
+  el.pdfFileInput.disabled = busy;
+  el.registerBtn.disabled = busy || !state.summary || !state.sourceUrl;
   el.generateTcBtn.disabled = busy || !state.summary;
   el.uploadTcBtn.disabled = busy || !state.tcMarkdown || !state.notionPageId;
   el.copySummaryBtn.disabled = !state.summary;
@@ -638,26 +651,138 @@ async function login(event) {
   }
 }
 
-async function analyze() {
-  if (state.isAnalyzing) {
+const PDF_ANALYSIS_PATH = "/api/pdf-analysis";
+const MAX_PDF_BYTES = 20 * 1024 * 1024;
+
+function clearNotionRegistration() {
+  state.notionPageId = "";
+  state.notionPageUrl = "";
+  el.linkPanel.classList.add("hidden");
+  el.notionPageLink.removeAttribute("href");
+  el.notionPageLink.textContent = "";
+}
+
+function clearTicketResult() {
+  Object.assign(state, { sourceUrl: "", sourcePageId: "", title: "", sourceContent: "", summary: "", tcMarkdown: "" });
+  clearNotionRegistration();
+  setPreview(el.summaryPreview, "", "요약 결과가 여기에 표시됩니다.");
+  setPreview(el.tcPreview, "", "TC 결과가 여기에 표시됩니다.");
+  el.summaryMeta.textContent = "";
+  el.tcMeta.textContent = "";
+}
+
+function changeTicketSource() {
+  const pdf = el.ticketSource.value === "pdf";
+  el.notionSourceFields.classList.toggle("hidden", pdf);
+  el.pdfSourceFields.classList.toggle("hidden", !pdf);
+  el.pdfProgress.classList.add("hidden");
+  clearTicketResult();
+  if (isGeminiCoolingDown()) renderGeminiCooldownMessage();
+  else {
+    setBusy(false);
+    showMessage("");
+  }
+}
+
+function showPdfFileInfo(pageCount) {
+  const file = state.pdfFile;
+  if (!file) {
+    el.pdfFileInfo.textContent = "최대 20 MB · 300페이지";
     return;
   }
+  const size = file.size >= 1024 * 1024
+    ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+    : `${Math.max(0.1, file.size / 1024).toFixed(1)} KB`;
+  el.pdfFileInfo.textContent = `${file.name} · ${pageCount ? `${pageCount}페이지 · ` : ""}${size}`;
+}
+
+function selectPdf(files) {
+  if (state.busy || !files.length) return;
+  const file = files[0];
+  let message = "";
+  if (files.length !== 1) message = "PDF 파일을 한 개 선택해 주세요.";
+  else if (!file.name.toLowerCase().endsWith(".pdf") || (file.type && file.type !== "application/pdf")) {
+    message = "PDF 파일만 선택해 주세요.";
+  } else if (!file.size) message = "빈 PDF 파일입니다.";
+  else if (file.size > MAX_PDF_BYTES) message = "PDF는 최대 20 MB까지 업로드할 수 있습니다.";
+  state.pdfFile = message ? null : file;
+  clearTicketResult();
+  el.pdfProgress.classList.add("hidden");
+  showPdfFileInfo();
+  if (message) setError(message);
+  else if (isGeminiCoolingDown()) renderGeminiCooldownMessage();
+  else {
+    setBusy(false);
+    showMessage("");
+  }
+}
+
+function pdfAnalysisError(data, status) {
+  const error = new Error(data.message || "PDF 분석 요청에 실패했습니다.");
+  error.status = status;
+  error.data = data;
+  return error;
+}
+
+async function analyzePdf(file) {
+  el.pdfProgress.classList.remove("hidden");
+  el.pdfProgress.removeAttribute("value");
+  showMessage("PDF를 업로드하는 중입니다.");
+  let response;
+  try {
+    response = await fetch(PDF_ANALYSIS_PATH, {
+      method: "POST",
+      headers: {
+        "Content-Type": file.type || "application/pdf",
+        "X-PDF-Filename": encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+  } catch (error) {
+    throw new Error("PDF를 업로드하지 못했습니다. 서버 연결을 확인해 주세요.", { cause: error });
+  }
+  let job = await response.json().catch(() => ({}));
+  if (!response.ok || !job.ok) throw pdfAnalysisError(job, response.status);
+  const statusUrl = `${PDF_ANALYSIS_PATH}/${encodeURIComponent(job.jobId)}`;
+  while (job.status === "running") {
+    showMessage(job.message);
+    el.pdfProgress.value = job.progress;
+    if (job.pageCount) showPdfFileInfo(job.pageCount);
+    await delay(1000);
+    try {
+      job = await apiGet(statusUrl);
+    } catch (error) {
+      if (error.status) throw error;
+      throw new Error("PDF 분석 진행 상태를 확인할 수 없습니다. 서버 연결을 확인해 주세요.", { cause: error });
+    }
+  }
+  if (job.status !== "completed") throw pdfAnalysisError(job, job.errorStatus);
+  el.pdfProgress.value = 100;
+  showPdfFileInfo(job.result.pageCount);
+  return job.result;
+}
+
+async function analyze() {
+  if (state.busy || state.isAnalyzing) return;
   if (isGeminiCoolingDown()) {
     renderGeminiCooldownMessage();
     return;
   }
+  const pdf = el.ticketSource.value === "pdf";
   const url = el.notionUrl.value.trim();
-  if (!url) {
-    setError("노션 링크를 입력해 주세요.");
+  if (pdf ? !state.pdfFile : !url) {
+    setError(pdf ? "PDF 파일을 선택해 주세요." : "노션 링크를 입력해 주세요.");
     return;
   }
   state.isAnalyzing = true;
   setBusy(true, "분석 중");
-  el.analyzeBtn.disabled = true;
-  showMessage("노션 페이지를 읽고 Gemini로 요약을 생성하는 중입니다.");
-  showWorkProgress("분석 요약 생성 중", "노션 페이지를 읽고 Gemini 응답을 기다리는 중입니다.");
+  if (!pdf) {
+    showMessage("노션 페이지를 읽고 Gemini로 요약을 생성하는 중입니다.");
+    showWorkProgress("분석 요약 생성 중", "노션 페이지를 읽고 Gemini 응답을 기다리는 중입니다.");
+  }
   try {
-    const data = await apiPost("/api/analyze", { url });
+    const data = pdf ? await analyzePdf(state.pdfFile) : await apiPost("/api/analyze", { url });
+    if (pdf || state.sourceUrl !== data.sourceUrl) clearNotionRegistration();
     Object.assign(state, {
       sourceUrl: data.sourceUrl,
       sourcePageId: data.sourcePageId,
@@ -668,11 +793,15 @@ async function analyze() {
     });
     setPreview(el.summaryPreview, state.summary, "요약 결과가 여기에 표시됩니다.");
     setPreview(el.tcPreview, "", "TC 결과가 여기에 표시됩니다.");
-    el.summaryMeta.textContent = state.title;
+    el.summaryMeta.textContent = pdf ? `${state.title} · PDF · ${data.pageCount}페이지` : state.title;
     el.tcMeta.textContent = "";
-    setDone("요약 생성이 완료되었습니다.");
+    const unreadable = data.unreadablePageCount;
+    setDone(pdf
+      ? `PDF 분석이 완료되었습니다.${unreadable ? ` 추출할 텍스트가 없는 ${unreadable}페이지를 제외했습니다.` : ""}`
+      : "요약 생성이 완료되었습니다.");
   } catch (error) {
     console.error(error);
+    if (pdf) el.pdfProgress.classList.add("hidden");
     if (error.status === 429 && error.data && error.data.retryAfterSeconds) {
       setGeminiCooldown(error.data.retryAfterSeconds, error.data.reason || "");
       return;
@@ -681,7 +810,7 @@ async function analyze() {
   } finally {
     state.isAnalyzing = false;
     state.busy = false;
-    hideWorkProgress();
+    if (!pdf) hideWorkProgress();
     syncButtons();
   }
 }
@@ -1327,6 +1456,23 @@ function pixelOpenDevice() {
 }
 
 el.analyzeBtn.addEventListener("click", analyze);
+el.analyzePdfBtn.addEventListener("click", analyze);
+el.ticketSource.addEventListener("change", changeTicketSource);
+el.pdfDropZone.addEventListener("click", () => el.pdfFileInput.click());
+el.pdfFileInput.addEventListener("change", () => {
+  selectPdf(el.pdfFileInput.files);
+  el.pdfFileInput.value = "";
+});
+for (const eventName of ["dragover", "drop"]) {
+  el.pdfSourceFields.addEventListener(eventName, (event) => {
+    event.preventDefault();
+    el.pdfDropZone.classList.toggle("drag-over", eventName === "dragover" && !state.busy);
+    if (eventName === "drop" && event.dataTransfer) selectPdf(event.dataTransfer.files);
+  });
+}
+el.pdfSourceFields.addEventListener("dragleave", (event) => {
+  if (!el.pdfSourceFields.contains(event.relatedTarget)) el.pdfDropZone.classList.remove("drag-over");
+});
 el.registerBtn.addEventListener("click", registerSummary);
 el.generateTcBtn.addEventListener("click", generateTc);
 el.uploadTcBtn.addEventListener("click", uploadTc);
