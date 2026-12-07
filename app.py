@@ -9,6 +9,7 @@ import secrets
 from http.cookies import SimpleCookie
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -21,6 +22,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from notion_html_service import GenerateRequest, generate_report, list_target_versions
+from pdf_analysis import (
+    MAX_PDF_BYTES, PDF_PROMPT_RULES, PdfAnalysisError,
+    merge_pdf_summaries, pdf_summary_items, read_pdf_pages,
+)
+from ticket_sources import normalize_notion, normalize_pdf, pdf_chunks
 
 
 ROOT = Path(__file__).resolve().parent
@@ -59,6 +65,12 @@ EMBED_JOBS_LOCK = threading.Lock()
 EMBED_JOBS = {}
 EMBED_JOB_TTL_SECONDS = 3600
 EMBED_JOB_MAX_ACTIVE = 2
+PDF_ANALYSIS_PATH = "/api/pdf-analysis"
+PDF_JOBS_LOCK = threading.Lock()
+PDF_JOBS = {}
+PDF_JOB_TTL_SECONDS = 600
+PDF_JOB_MAX_ACTIVE = 2
+PDF_UPLOAD_SLOTS = threading.BoundedSemaphore(PDF_JOB_MAX_ACTIVE)
 
 
 class UserFacingError(Exception):
@@ -89,7 +101,7 @@ load_env()
 def json_response(handler, status, payload, extra_headers=None):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
-    for key, value in (extra_headers or {}).items():
+    for key, value in extra_headers or ():
         handler.send_header(key, value)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Cache-Control", "no-store")
@@ -897,11 +909,16 @@ def gemini_request(prompt, max_tokens=4096, request_id="-", operation="gemini", 
     raise UserFacingError("Gemini 응답 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.", 502)
 
 
-def build_summary_prompt(title, content):
+def build_summary_prompt(title, content, *, pdf=False):
     content_limit = env_int("SUMMARY_CONTENT_LIMIT", DEFAULT_SUMMARY_CONTENT_LIMIT)
     limited_content = content[:content_limit]
+    rules = (
+        PDF_PROMPT_RULES if pdf else
+        "본문 하단에 [댓글/논의] 섹션이 있으면 최신 논의와 변경 요청으로 간주해 문서 본문보다 우선해서 반영한다."
+    )
+    document = "PDF 문서를" if pdf else "기획서가 부족한 노션 티켓을"
     return f"""
-너는 시니어 QA와 서비스 기획 리뷰어다. 기획서가 부족한 노션 티켓을 읽고 QA가 바로 이해할 수 있게 분석 요약을 작성한다.
+너는 시니어 QA와 서비스 기획 리뷰어다. {document} 읽고 QA가 바로 이해할 수 있게 분석 요약을 작성한다.
 
 반드시 아래 Markdown 형식만 출력한다. 코드블록, 머리말, 부연 설명은 금지한다.
 
@@ -932,7 +949,7 @@ def build_summary_prompt(title, content):
 </aside>
 
 각 섹션은 티켓 근거가 부족하면 "티켓 내 명시 없음"이라고 적고, 추정은 "추정:"으로 표시한다.
-본문 하단에 [댓글/논의] 섹션이 있으면 최신 논의와 변경 요청으로 간주해 문서 본문보다 우선해서 반영한다.
+{rules}
 
 [티켓 제목]
 {title}
@@ -1329,43 +1346,182 @@ def analyze_ticket(payload):
             raise UserFacingError("이미 동일한 노션 링크 분석이 진행 중입니다. 잠시 후 다시 확인해 주세요.", 409)
         ACTIVE_ANALYZE_KEYS.add(analyze_key)
     try:
-        ticket = fetch_ticket(source_url, request_id=request_id)
-        summary_limit = env_int("SUMMARY_CONTENT_LIMIT", DEFAULT_SUMMARY_CONTENT_LIMIT)
-        sent_content_length = min(len(ticket["content"]), summary_limit)
-        prompt = build_summary_prompt(ticket["title"], ticket["content"])
-        gemini_images = prepare_gemini_images(ticket.get("images") or [], request_id)
-        log_event(
-            request_id,
-            (
-                f"/api/analyze notion sourcePageId={ticket['page_id']} title={ticket['title']} "
-                f"content_length={len(ticket['content'])} sent_content_length={sent_content_length} "
-                f"prompt_length={len(prompt)} image_blocks={len(ticket.get('images') or [])} "
-                f"sent_images={len(gemini_images)} comments={ticket.get('comment_count', 0)} "
-                f"comment_images={ticket.get('comment_image_count', 0)}"
-            ),
-        )
-        summary = gemini_request(
-            prompt,
-            max_tokens=4096,
-            request_id=request_id,
-            operation="summary",
-            images=gemini_images,
-        )
-        if "작업 내용 요약" not in summary or "검증 포인트" not in summary:
-            log_event(request_id, "summary parse failed: required headings missing")
-            raise UserFacingError("요약 결과 파싱에 실패했습니다. 다시 시도해 주세요.", 502)
-        log_event(request_id, f"/api/analyze success summary_length={len(summary)}")
-        return {
-            "requestId": request_id,
-            "sourceUrl": source_url,
-            "sourcePageId": ticket["page_id"],
-            "title": ticket["title"],
-            "sourceContent": ticket["content"],
-            "summary": summary,
-        }
+        source = normalize_notion(fetch_ticket(source_url, request_id=request_id), source_url)
+        return analyze_source(source, request_id)
     finally:
         with ACTIVE_ANALYZE_LOCK:
             ACTIVE_ANALYZE_KEYS.discard(analyze_key)
+
+
+def summarize_source_chunk(source, content, request_id, images=None):
+    is_pdf = source.source_type == "pdf"
+    prompt = build_summary_prompt(source.source_name, content, pdf=is_pdf)
+    if not is_pdf:
+        metadata = source.metadata
+        summary_limit = env_int("SUMMARY_CONTENT_LIMIT", DEFAULT_SUMMARY_CONTENT_LIMIT)
+        log_event(
+            request_id,
+            (
+                f"/api/analyze notion sourcePageId={metadata['page_id']} title={source.source_name} "
+                f"content_length={len(content)} sent_content_length={min(len(content), summary_limit)} "
+                f"prompt_length={len(prompt)} image_blocks={len(metadata.get('images') or [])} "
+                f"sent_images={len(images or [])} comments={metadata.get('comment_count', 0)} "
+                f"comment_images={metadata.get('comment_image_count', 0)}"
+            ),
+        )
+    summary = gemini_request(prompt, max_tokens=4096, request_id=request_id, operation="summary", images=images)
+    if "작업 내용 요약" not in summary or "검증 포인트" not in summary:
+        log_event(request_id, "summary parse failed: required headings missing")
+        raise UserFacingError("요약 결과 파싱에 실패했습니다. 다시 시도해 주세요.", 502)
+    return summary
+
+
+def analyze_source(source, request_id, progress=None):
+    metadata = source.metadata
+    if source.source_type == "pdf":
+        # Keep split fragments within both the existing prompt limit and the PDF budget.
+        limit = min(DEFAULT_SUMMARY_CONTENT_LIMIT, env_int("SUMMARY_CONTENT_LIMIT", DEFAULT_SUMMARY_CONTENT_LIMIT))
+        if limit < 1000:
+            raise UserFacingError("PDF 분석에는 SUMMARY_CONTENT_LIMIT을 1000 이상으로 설정해 주세요.", 500)
+        chunks = list(pdf_chunks(source, limit))
+        summaries = []
+        for index, (content, pages) in enumerate(chunks, 1):
+            first, last = min(pages), max(pages)
+            page_label = str(first) if first == last else f"{first}~{last}"
+            progress(
+                f"QA 요구사항 분석 중 · {page_label}페이지 ({index}/{len(chunks)})",
+                30 + int(64 * (index - 1) / len(chunks)),
+            )
+            partial = summarize_source_chunk(source, content, request_id)
+            summaries.append(pdf_summary_items(partial, pages))
+        progress("분석 결과를 병합하는 중입니다.", 96)
+        summary = merge_pdf_summaries(summaries)
+        # Keep the original PDF text out of completed jobs. TC generation uses the cited summary.
+        source_content = ""
+    else:
+        source_content = source.content
+        images = prepare_gemini_images(metadata.get("images") or [], request_id)
+        summary = summarize_source_chunk(source, source_content, request_id, images)
+
+    log_event(request_id, f"ticket analysis success source={source.source_type} summary_length={len(summary)}")
+    result = {
+        "requestId": request_id,
+        "sourceUrl": metadata.get("url", ""),
+        "sourcePageId": metadata.get("page_id", ""),
+        "title": source.source_name,
+        "sourceContent": source_content,
+        "summary": summary,
+    }
+    if source.source_type == "pdf":
+        result.update(
+            sourceType="pdf",
+            pageCount=metadata["page_count"],
+            unreadablePageCount=metadata["unreadable_page_count"],
+        )
+    return result
+
+
+def read_pdf_upload(handler):
+    mime = (handler.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if mime != "application/pdf":
+        raise UserFacingError("PDF 파일만 업로드할 수 있습니다. (application/pdf)", 415)
+    try:
+        name = urllib.parse.unquote(handler.headers.get("X-PDF-Filename", ""), errors="strict")
+    except UnicodeError:
+        raise UserFacingError("PDF 파일명이 올바르지 않습니다.", 400) from None
+    if not name.lower().endswith(".pdf") or len(name) > 255 or not name.isprintable() or re.search(r"[/\\]", name):
+        raise UserFacingError("올바른 .pdf 파일을 선택해 주세요.", 400)
+    if handler.headers.get("Transfer-Encoding") or len(handler.headers.get_all("Content-Length", [])) > 1:
+        raise UserFacingError("PDF 업로드 요청 형식이 올바르지 않습니다.", 400)
+    length_header = handler.headers.get("Content-Length", "")
+    if not re.fullmatch(r"[0-9]{1,12}", length_header):
+        raise UserFacingError("PDF 파일 크기를 확인할 수 없습니다.", 411)
+    length = int(length_header)
+    if length == 0:
+        raise UserFacingError("빈 PDF 파일입니다.", 400)
+    if length > MAX_PDF_BYTES:
+        raise UserFacingError("PDF는 최대 20 MB까지 업로드할 수 있습니다.", 413)
+    timeout = handler.connection.gettimeout()
+    try:
+        handler.connection.settimeout(30)
+        data = handler.rfile.read(length)
+    except TimeoutError:
+        raise UserFacingError("PDF 업로드 시간이 초과되었습니다. 다시 시도해 주세요.", 408) from None
+    finally:
+        handler.connection.settimeout(timeout)
+    if len(data) != length:
+        raise UserFacingError("PDF 업로드가 완료되지 않았습니다. 다시 시도해 주세요.", 400)
+    return name, data
+
+
+def start_pdf_job(name, data, owner):
+    request_id = uuid.uuid4().hex
+    raise_if_gemini_limited(request_id, "summary")
+    with PDF_JOBS_LOCK:
+        if sum(job["status"] == "running" for job in PDF_JOBS.values()) >= PDF_JOB_MAX_ACTIVE:
+            raise UserFacingError("다른 PDF를 분석 중입니다. 잠시 후 다시 시도해 주세요.", 429)
+        if len(PDF_JOBS) >= 20:
+            oldest = next(key for key, job in PDF_JOBS.items() if job["status"] != "running")
+            PDF_JOBS.pop(oldest)["expiration"].cancel()
+        PDF_JOBS[request_id] = {
+            "status": "running", "message": "PDF 업로드 완료", "progress": 5, "owner": owner,
+        }
+    pdf_file = None
+    try:
+        pdf_file = tempfile.TemporaryFile()
+        pdf_file.write(data)
+        pdf_file.seek(0)
+        threading.Thread(target=run_pdf_job, args=(request_id, name, pdf_file), daemon=True).start()
+    except Exception:
+        if pdf_file is not None:
+            pdf_file.close()
+        expire_pdf_job(request_id)
+        raise
+    return {"jobId": request_id, "status": "running", "message": "PDF 업로드 완료", "progress": 5}
+
+
+def expire_pdf_job(job_id):
+    with PDF_JOBS_LOCK:
+        PDF_JOBS.pop(job_id, None)
+
+
+def run_pdf_job(job_id, name, pdf_file):
+    def progress(message, percent, **details):
+        with PDF_JOBS_LOCK:
+            PDF_JOBS[job_id].update(message=message, progress=percent, **details)
+
+    def extracted(done, total):
+        progress(f"PDF 내용 추출 중 · {done}/{total}페이지", 8 + int(22 * done / total), pageCount=total)
+
+    try:
+        progress("PDF 내용을 추출하는 중입니다.", 8)
+        with pdf_file:
+            pages = read_pdf_pages(pdf_file, extracted)
+        source = normalize_pdf(name, pages)
+        result = analyze_source(source, job_id, progress)
+        outcome = {"status": "completed", "message": "PDF 분석 완료", "progress": 100, "result": result}
+    except UserFacingError as exc:
+        log_event(job_id, f"PDF analysis failed status={exc.status}")
+        outcome = {"status": "failed", "message": exc.message, "errorStatus": exc.status, **exc.extra}
+    except PdfAnalysisError as exc:
+        log_event(job_id, f"PDF analysis failed status={exc.status}")
+        outcome = {"status": "failed", "message": str(exc), "errorStatus": exc.status}
+    except Exception:
+        traceback.print_exc()
+        outcome = {"status": "failed", "message": "PDF 분석 중 오류가 발생했습니다. 다시 시도해 주세요.", "errorStatus": 500}
+    expiration = threading.Timer(PDF_JOB_TTL_SECONDS, expire_pdf_job, args=(job_id,))
+    expiration.daemon = True
+    with PDF_JOBS_LOCK:
+        PDF_JOBS[job_id].update(outcome, expiration=expiration)
+        expiration.start()
+
+
+def get_pdf_job(job_id, owner):
+    with PDF_JOBS_LOCK:
+        job = PDF_JOBS.get(job_id)
+        if not job or job["owner"] != owner:
+            raise UserFacingError("PDF 분석 작업을 찾을 수 없습니다. 파일을 다시 분석해 주세요.", 404)
+        return {key: value for key, value in job.items() if key not in {"owner", "expiration"}}
 
 
 def create_tc(payload):
@@ -1832,7 +1988,7 @@ def get_defect_search():
         return SEARCH_SERVICE
 
 
-def search_session_cookie():
+def search_session_cookie(path="/api/defects"):
     session = secrets.token_urlsafe(32)
     with SEARCH_SESSIONS_LOCK:
         now = time.time()
@@ -1841,12 +1997,10 @@ def search_session_cookie():
                 del SEARCH_SESSIONS[key]
         SEARCH_SESSIONS[session] = now + 43200
     secure = "; Secure" if os.environ.get("RENDER") else ""
-    return f"qa_search_session={session}; Path=/api/defects; HttpOnly; SameSite=Strict; Max-Age=43200{secure}"
+    return f"qa_search_session={session}; Path={path}; HttpOnly; SameSite=Strict; Max-Age=43200{secure}"
 
 
-def require_search_session(handler):
-    if not os.environ.get("APP_LOGIN_PASSWORD"):
-        return
+def get_search_session(handler):
     cookie = SimpleCookie()
     try:
         cookie.load(handler.headers.get("Cookie", ""))
@@ -1855,8 +2009,19 @@ def require_search_session(handler):
             valid = value and SEARCH_SESSIONS.get(value.value, 0) > time.time()
     except Exception:
         valid = False
-    if not valid:
+    return value.value if valid else None
+
+
+def require_search_session(handler):
+    if os.environ.get("APP_LOGIN_PASSWORD") and not get_search_session(handler):
         raise UserFacingError("로그인 후 결함 검색을 사용해 주세요.", 401)
+
+
+def pdf_session(handler):
+    owner = get_search_session(handler)
+    if os.environ.get("APP_LOGIN_PASSWORD") and not owner:
+        raise UserFacingError("로그인 후 PDF 분석을 사용해 주세요.", 401)
+    return owner
 
 
 class AppHandler(BaseHTTPRequestHandler):
@@ -1918,6 +2083,13 @@ class AppHandler(BaseHTTPRequestHandler):
                 json_response(self, 400, {"ok": False, "message": str(exc) if not str(exc).startswith("invalid literal") else "결과 범위가 올바르지 않습니다."})
             except Exception:
                 json_response(self, 500, {"ok": False, "message": "검색 처리 중 오류가 발생했습니다."})
+            return
+        if path.startswith(f"{PDF_ANALYSIS_PATH}/"):
+            try:
+                result = get_pdf_job(path.removeprefix(f"{PDF_ANALYSIS_PATH}/"), pdf_session(self))
+                json_response(self, 200, {"ok": True, **result})
+            except UserFacingError as exc:
+                json_response(self, exc.status, {"ok": False, "message": exc.message})
             return
         if path.startswith("/api/embed-jobs/"):
             try:
@@ -2023,13 +2195,27 @@ class AppHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            if self.path == PDF_ANALYSIS_PATH:
+                owner = pdf_session(self)
+                if not PDF_UPLOAD_SLOTS.acquire(blocking=False):
+                    raise UserFacingError("다른 PDF를 업로드 중입니다. 잠시 후 다시 시도해 주세요.", 429)
+                try:
+                    name, data = read_pdf_upload(self)
+                    result = start_pdf_job(name, data, owner)
+                finally:
+                    PDF_UPLOAD_SLOTS.release()
+                json_response(self, 202, {"ok": True, **result})
+                return
             payload = read_json_body(self)
-            response_headers = {}
+            response_headers = []
             if self.path == "/api/analyze":
                 result = analyze_ticket(payload)
             elif self.path == "/api/login":
                 result = login(payload)
-                response_headers["Set-Cookie"] = search_session_cookie()
+                response_headers = [
+                    ("Set-Cookie", search_session_cookie()),
+                    ("Set-Cookie", search_session_cookie(PDF_ANALYSIS_PATH)),
+                ]
             elif self.path == "/api/defects/refresh":
                 require_search_session(self)
                 service = get_defect_search()
