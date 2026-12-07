@@ -276,6 +276,66 @@ class TicketHTTPTests(unittest.TestCase):
                 self.assertNotIn("result", failure)
             self.assertEqual(self.request("/api/health")[0], 200)
 
+    def test_pdf_register_and_upload_tc_to_the_same_page(self):
+        page_id = "12345678-1234-1234-1234-123456789abc"
+        page_url = "https://www.notion.so/" + page_id
+        reports = {}
+        tc = (
+            "| TC-ID | Priority | Type | Screen | Preconditions | Test Case | Description | Expected Result | AOS | iOS | Comment |\n"
+            "|---|---|---|---|---|---|---|---|---|---|---|\n"
+            "| TC-1 | P1 | Boundary | 결제 | 로그인 | PIN 오류 | 5회 오류 | 차단 | | | |"
+        )
+        json_headers = {"Content-Type": "application/json"}
+
+        def notion(method, path, payload=None):
+            if (method, path) == ("POST", "/pages"):
+                reports["page"] = payload
+                return {"id": page_id, "url": page_url}
+            if (method, path) == ("GET", f"/blocks/{page_id}/children?page_size=100"):
+                return {"results": reports["page"]["children"]}
+            if (method, path) == ("PATCH", f"/blocks/{page_id}/children"):
+                reports["tc"] = payload
+                return {}
+            if (method, path) == ("PATCH", f"/pages/{page_id}"):
+                reports["checkbox"] = payload["properties"]["TC 생성 여부"]["checkbox"]
+                return {}
+            if (method, path) == ("GET", f"/pages/{page_id}"):
+                return {"url": page_url}
+            self.fail(f"Unexpected Notion call: {method} {path}")
+
+        pdf_payload = json.dumps({"title": "결제 명세.pdf", "pageCount": 6, "summary": summary_fixture(1)}).encode()
+        endpoint = f"{app.PDF_ANALYSIS_PATH}/register"
+        with (
+            patch.dict(os.environ, {"APP_LOGIN_PASSWORD": "local-test"}),
+            patch("app.ensure_target_database", return_value=("target", "이름", {})),
+            patch("app.notion_request", side_effect=notion),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as unauthorized:
+                self.request(endpoint, pdf_payload, json_headers)
+            self.assertEqual(unauthorized.exception.code, 401)
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            self.request("/api/login", b'{"password":"local-test"}', json_headers, opener)
+            _, registered = self.request(endpoint, pdf_payload, json_headers, opener)
+            self.assertEqual(registered["page_id"], page_id)
+            self.assertNotIn("원본 노션 링크", reports["page"]["properties"])
+            self.assertIn("원본 PDF · 결제 명세.pdf · 6페이지", json.dumps(reports["page"]["children"], ensure_ascii=False))
+            status, uploaded = self.request("/api/upload-tc", json.dumps({
+                "pageId": registered["page_id"], "title": "결제 명세.pdf",
+                "summary": summary_fixture(1), "tcMarkdown": tc,
+            }).encode(), json_headers, opener)
+            self.assertEqual((status, uploaded["url"]), (200, page_url))
+            self.assertTrue(reports["checkbox"])
+            self.assertIn("TC-1", json.dumps(reports["tc"], ensure_ascii=False))
+            self.assertIn("[PDF · p.1]", json.dumps(reports["tc"], ensure_ascii=False))
+
+            with self.assertRaises(urllib.error.HTTPError) as missing_notion_url:
+                self.request("/api/register-summary", pdf_payload, json_headers, opener)
+            self.assertEqual(missing_notion_url.exception.code, 400)
+            self.request("/api/register-summary", json.dumps({
+                "sourceUrl": page_url, "title": "기존 티켓", "summary": summary_fixture(None),
+            }).encode(), json_headers, opener)
+            self.assertEqual(reports["page"]["properties"]["원본 노션 링크"], {"url": page_url})
+
     def test_notion_api_keeps_prompt_and_result_contract(self):
         page_id = "a" * 32
         url = f"https://www.notion.so/{page_id}"

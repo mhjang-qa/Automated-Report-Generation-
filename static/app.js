@@ -1,5 +1,7 @@
 const state = {
   pdfFile: null,
+  sourceType: "",
+  pageCount: 0,
   sourceUrl: "",
   sourcePageId: "",
   title: "",
@@ -459,7 +461,7 @@ function syncButtons() {
   el.ticketSource.disabled = busy;
   el.pdfDropZone.disabled = busy;
   el.pdfFileInput.disabled = busy;
-  el.registerBtn.disabled = busy || !state.summary || !state.sourceUrl;
+  el.registerBtn.disabled = busy || !state.summary || (!state.sourceUrl && state.sourceType !== "pdf");
   el.generateTcBtn.disabled = busy || !state.summary;
   el.uploadTcBtn.disabled = busy || !state.tcMarkdown || !state.notionPageId;
   el.copySummaryBtn.disabled = !state.summary;
@@ -663,7 +665,7 @@ function clearNotionRegistration() {
 }
 
 function clearTicketResult() {
-  Object.assign(state, { sourceUrl: "", sourcePageId: "", title: "", sourceContent: "", summary: "", tcMarkdown: "" });
+  Object.assign(state, { sourceType: "", pageCount: 0, sourceUrl: "", sourcePageId: "", title: "", sourceContent: "", summary: "", tcMarkdown: "" });
   clearNotionRegistration();
   setPreview(el.summaryPreview, "", "요약 결과가 여기에 표시됩니다.");
   setPreview(el.tcPreview, "", "TC 결과가 여기에 표시됩니다.");
@@ -784,6 +786,8 @@ async function analyze() {
     const data = pdf ? await analyzePdf(state.pdfFile) : await apiPost("/api/analyze", { url });
     if (pdf || state.sourceUrl !== data.sourceUrl) clearNotionRegistration();
     Object.assign(state, {
+      sourceType: data.sourceType || "notion",
+      pageCount: data.pageCount || 0,
       sourceUrl: data.sourceUrl,
       sourcePageId: data.sourcePageId,
       title: data.title,
@@ -820,12 +824,18 @@ async function registerSummary() {
   showMessage("요약 결과를 대상 노션 DB에 저장하는 중입니다.");
   showWorkProgress("노션 등록 중", "요약 결과를 대상 Notion DB에 저장하는 중입니다.");
   try {
-    const data = await apiPost("/api/register-summary", {
-      sourceUrl: state.sourceUrl,
-      title: state.title,
-      summary: state.summary,
-      sourceContent: state.sourceContent,
-    });
+    const data = state.sourceType === "pdf"
+      ? await apiPost(`${PDF_ANALYSIS_PATH}/register`, {
+        title: state.title,
+        pageCount: state.pageCount,
+        summary: state.summary,
+      })
+      : await apiPost("/api/register-summary", {
+        sourceUrl: state.sourceUrl,
+        title: state.title,
+        summary: state.summary,
+        sourceContent: state.sourceContent,
+      });
     state.notionPageId = data.page_id;
     state.notionPageUrl = data.url;
     renderNotionLink();

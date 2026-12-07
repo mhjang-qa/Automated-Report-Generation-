@@ -26,6 +26,7 @@ from pdf_analysis import (
     MAX_PDF_BYTES, PDF_PROMPT_RULES, PdfAnalysisError,
     merge_pdf_summaries, pdf_summary_items, read_pdf_pages,
 )
+from pdf_source import MAX_PDF_PAGES
 from ticket_sources import normalize_notion, normalize_pdf, pdf_chunks
 
 
@@ -1252,20 +1253,23 @@ def draft_summary_title(title):
     return f"{base} {suffix}"
 
 
-def create_summary_page(source_url, title, summary, tc_generated=False, source_content=""):
+def create_summary_page(source_url, title, summary, tc_generated=False, source_content="", *, pdf_page_count=None):
     db_id, title_name, _ = ensure_target_database()
     page_title = draft_summary_title(title)
     payload = {
         "parent": {"database_id": db_id},
         "properties": {
             title_name: {"title": rt(page_title)},
-            "원본 노션 링크": {"url": source_url},
             "요약 상태": {"select": {"name": "요약 완료"}},
             "생성 일시": {"date": {"start": datetime.now(timezone.utc).isoformat()}},
             "TC 생성 여부": {"checkbox": bool(tc_generated)},
         },
         "children": summary_tc_layout_blocks(summary, title=title, source_content=source_content),
     }
+    if pdf_page_count is not None:
+        payload["children"].insert(0, paragraph(f"원본 PDF · {title} · {pdf_page_count}페이지"))
+    else:
+        payload["properties"]["원본 노션 링크"] = {"url": source_url}
     page = notion_request("POST", "/pages", payload)
     return {"page_id": page["id"], "url": page.get("url", "")}
 
@@ -1544,16 +1548,22 @@ def create_tc(payload):
     return {"tcMarkdown": clean_markdown_table(tc)}
 
 
-def register_summary(payload):
+def register_summary(payload, *, pdf=False):
     source_url = (payload.get("sourceUrl") or payload.get("url") or "").strip()
-    title = (payload.get("title") or "노션 티켓 요약").strip()
+    title = (payload.get("title") or "").strip()
     summary = (payload.get("summary") or "").strip()
-    source_content = (payload.get("sourceContent") or "").strip()
-    if not source_url:
+    if pdf:
+        page_count = payload.get("pageCount")
+        if not title.lower().endswith(".pdf") or type(page_count) is not int or not 1 <= page_count <= MAX_PDF_PAGES:
+            raise UserFacingError("PDF 파일명 또는 페이지 수가 올바르지 않습니다. PDF를 다시 분석해 주세요.", 400)
+    elif not source_url:
         raise UserFacingError("원본 노션 링크가 없습니다. 먼저 분석 요약을 생성해 주세요.", 400)
     if not summary:
         raise UserFacingError("저장할 요약 결과가 없습니다.", 400)
-    return create_summary_page(source_url, title, summary, False, source_content)
+    if pdf:
+        return create_summary_page("", title, summary, pdf_page_count=page_count)
+    source_content = (payload.get("sourceContent") or "").strip()
+    return create_summary_page(source_url, title or "노션 티켓 요약", summary, False, source_content)
 
 
 def login(payload):
@@ -2223,6 +2233,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 require_search_session(self)
                 service = get_defect_search()
                 result = {"started": service.start_refresh(), "index": service.status()}
+            elif self.path == f"{PDF_ANALYSIS_PATH}/register":
+                pdf_session(self)
+                result = register_summary(payload, pdf=True)
             elif self.path == "/api/register-summary":
                 result = register_summary(payload)
             elif self.path == "/api/generate-tc":
