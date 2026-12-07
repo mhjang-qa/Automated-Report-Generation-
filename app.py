@@ -23,7 +23,7 @@ from pathlib import Path
 
 from notion_html_service import GenerateRequest, generate_report, list_target_versions
 from pdf_analysis import (
-    MAX_PDF_BYTES, PDF_PROMPT_RULES, PdfAnalysisError,
+    MAX_PDF_BYTES, PDF_PROMPT_RULES, PdfAnalysisError, PdfSummaryFormatError,
     merge_pdf_summaries, pdf_summary_items, read_pdf_pages,
 )
 from pdf_source import MAX_PDF_PAGES
@@ -913,13 +913,20 @@ def gemini_request(prompt, max_tokens=4096, request_id="-", operation="gemini", 
     raise UserFacingError("Gemini 응답 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.", 502)
 
 
-def build_summary_prompt(title, content, *, pdf=False):
+def build_summary_prompt(title, content, *, pdf=False, retry_pages=()):
     content_limit = env_int("SUMMARY_CONTENT_LIMIT", DEFAULT_SUMMARY_CONTENT_LIMIT)
     limited_content = content[:content_limit]
     rules = (
         PDF_PROMPT_RULES if pdf else
         "본문 하단에 [댓글/논의] 섹션이 있으면 최신 논의와 변경 요청으로 간주해 문서 본문보다 우선해서 반영한다."
     )
+    if retry_pages:
+        references = ", ".join(f"[PDF · p.{page}]" for page in sorted(retry_pages))
+        rules += (
+            "\n다섯 섹션의 제목을 그대로 출력한다. 각 항목은 한 줄의 불릿으로 작성한다."
+            f" 이번 본문에서 인용할 수 있는 페이지 표기는 {references}뿐이다."
+            " 근거 페이지가 있는 항목을 모두 유지한다. 해당 항목이 없는 섹션에만 '- 티켓 내 명시 없음'을 쓴다."
+        )
     document = "PDF 문서를" if pdf else "기획서가 부족한 노션 티켓을"
     return f"""
 너는 시니어 QA와 서비스 기획 리뷰어다. {document} 읽고 QA가 바로 이해할 수 있게 분석 요약을 작성한다.
@@ -1360,9 +1367,9 @@ def analyze_ticket(payload):
             ACTIVE_ANALYZE_KEYS.discard(analyze_key)
 
 
-def summarize_source_chunk(source, content, request_id, images=None):
+def summarize_source_chunk(source, content, request_id, images=None, *, retry_pages=()):
     is_pdf = source.source_type == "pdf"
-    prompt = build_summary_prompt(source.source_name, content, pdf=is_pdf)
+    prompt = build_summary_prompt(source.source_name, content, pdf=is_pdf, retry_pages=retry_pages)
     if not is_pdf:
         metadata = source.metadata
         summary_limit = env_int("SUMMARY_CONTENT_LIMIT", DEFAULT_SUMMARY_CONTENT_LIMIT)
@@ -1377,7 +1384,7 @@ def summarize_source_chunk(source, content, request_id, images=None):
             ),
         )
     summary = gemini_request(prompt, max_tokens=4096, request_id=request_id, operation="summary", images=images)
-    if "작업 내용 요약" not in summary or "검증 포인트" not in summary:
+    if not is_pdf and ("작업 내용 요약" not in summary or "검증 포인트" not in summary):
         log_event(request_id, "summary parse failed: required headings missing")
         raise UserFacingError("요약 결과 파싱에 실패했습니다. 다시 시도해 주세요.", 502)
     return summary
@@ -1400,7 +1407,24 @@ def analyze_source(source, request_id, progress=None):
                 30 + int(64 * (index - 1) / len(chunks)),
             )
             partial = summarize_source_chunk(source, content, request_id)
-            summaries.append(pdf_summary_items(partial, pages))
+            try:
+                items = pdf_summary_items(partial, pages)
+            except PdfSummaryFormatError as exc:
+                log_event(request_id, f"PDF summary retry chunk={index}/{len(chunks)} reason={exc.reason}")
+                progress(
+                    f"응답 형식과 근거 페이지 재확인 중 · {page_label}페이지 ({index}/{len(chunks)})",
+                    30 + int(64 * (index - 1) / len(chunks)),
+                )
+                partial = summarize_source_chunk(source, content, request_id, retry_pages=pages)
+                try:
+                    items = pdf_summary_items(partial, pages)
+                except PdfSummaryFormatError as retry_exc:
+                    log_event(request_id, f"PDF summary failed chunk={index}/{len(chunks)} reason={retry_exc.reason}")
+                    raise PdfAnalysisError(
+                        f"PDF {page_label}페이지의 분석 응답에서 유효한 형식과 근거 페이지를 확인하지 못했습니다. 다시 시도해 주세요.",
+                        502,
+                    ) from retry_exc
+            summaries.append(items)
         progress("분석 결과를 병합하는 중입니다.", 96)
         summary = merge_pdf_summaries(summaries)
         # Keep the original PDF text out of completed jobs. TC generation uses the cited summary.

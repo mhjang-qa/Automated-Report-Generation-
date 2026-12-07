@@ -150,6 +150,50 @@ class PdfSourceTests(unittest.TestCase):
         chunks = list(pdf_chunks(normalize_pdf("large.pdf", ["Short page"] * 36), 12000))
         self.assertEqual([len(pages) for _, pages in chunks], [12, 12, 12])
 
+    def test_markdown_variants_keep_verified_page_references(self):
+        response = summary_fixture(1).replace(
+            "**작업 내용 요약**", "# 작업 내용 요약",
+        ).replace(
+            "**개선 사항**", "### 3. **개선 사항:**",
+        ).replace(
+            "**검증 포인트**", "### QA 검증 포인트",
+        ).replace(
+            "- 티켓 내 명시 없음", "문서 내 명시 없음.",
+        ).replace(
+            "- [정책] 결제 PIN 5회 오류 시 차단한다. [PDF · p.1]",
+            "1. **[정책]** 결제 PIN 5회 오류 시\n   차단한다.\n   출처: **[PDF: pp. 1–2]**, [p.3].",
+        ).replace(
+            "- PIN 오류 경계를 검증한다. [PDF · p.1]",
+            "• PIN 오류 경계를 검증한다. [PDF p. 1, p. 2]",
+        )
+        items = pdf_summary_items("```markdown\n" + response + "\n```", {1, 2, 3})
+        self.assertEqual(items["개선 사항"], [("**[정책]** 결제 PIN 5회 오류 시 차단한다.", {1, 2, 3})])
+        self.assertEqual(items["검증 포인트"], [("PIN 오류 경계를 검증한다.", {1, 2})])
+
+    def test_page_range_must_have_evidence_for_every_page(self):
+        response = summary_fixture(1).replace("[PDF · p.1]", "[PDF: pp. 1–3]")
+        with self.assertRaises(PdfAnalysisError) as failure:
+            pdf_summary_items(response, {1, 3})
+        self.assertEqual(failure.exception.reason, "page_outside_chunk")
+
+    def test_bad_model_format_is_retried_once_for_the_same_pages(self):
+        source = normalize_pdf("policy.pdf", ["결제 PIN 정책"])
+        with patch("app.gemini_request", side_effect=[summary_fixture(9), summary_fixture(1)]) as model:
+            result = app.analyze_source(source, "test-retry", lambda *_: None)
+        self.assertEqual(model.call_count, 2)
+        retry_prompt = model.call_args.args[0]
+        self.assertIn("인용할 수 있는 페이지 표기는 [PDF · p.1]뿐이다", retry_prompt)
+        self.assertTrue(retry_prompt.endswith("[PDF · p.1]\n결제 PIN 정책"))
+        self.assertIn("[PDF · p.1]", result["summary"])
+        self.assertNotIn("[PDF · p.9]", result["summary"])
+
+    def test_repeated_bad_model_format_does_not_return_a_summary(self):
+        source = normalize_pdf("policy.pdf", ["결제 PIN 정책"])
+        with patch("app.gemini_request", return_value=summary_fixture(9)) as model:
+            with self.assertRaisesRegex(PdfAnalysisError, "PDF 1페이지"):
+                app.analyze_source(source, "test-retry-failed", lambda *_: None)
+        self.assertEqual(model.call_count, 2)
+
     def test_out_of_chunk_citations_cannot_be_displayed(self):
         for summary in (summary_fixture(14), summary_fixture(1).replace("결제 PIN", "결제 [PDF · p.14] PIN")):
             with self.assertRaisesRegex(PdfAnalysisError, "근거 페이지"):
